@@ -127,7 +127,11 @@ int convert_fasta_msa(FileInfo **files, int n_files,
         loci[i].source_stride = 1;
     }
 
-    return write_alignment_outputs(out_prefix, loci, n_msa, imap_fi,
+    if (select_alignment_samples(loci, n_msa, opts->samples, opts->quiet) != 0) {
+        free_locus_alns(loci, n_msa);
+        return 1;
+    }
+    return write_alignment_outputs(out_prefix, loci, n_msa, imap_fi, opts->samples,
                                    opts->min_length, opts->max_missing,
                                    opts->min_snps, opts->keep_invariant, cr);
 }

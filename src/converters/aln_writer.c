@@ -43,9 +43,97 @@ int write_loci_tsv(const char *out_prefix, const LocusProv *items, int n)
     return 0;
 }
 
+void free_locus_alns(LocusAln *loci, int n_loci)
+{
+    for (int i = 0; i < n_loci; i++) {
+        free(loci[i].name);
+        free(loci[i].source_kind);
+        free(loci[i].source_file);
+        free(loci[i].source_chrom);
+        for (int j = 0; j < loci[i].n_seqs; j++) {
+            free(loci[i].seq_names[j]);
+            free(loci[i].seqs[j]);
+        }
+        free(loci[i].seq_names);
+        free(loci[i].seqs);
+    }
+    free(loci);
+}
+
+int select_alignment_samples(LocusAln *loci, int n_loci, SampleSel *samples,
+                             int quiet)
+{
+    if (!samples || !samples->active) return 0;
+
+    int n_seen = 0, n_kept = 0;
+    char **seen = NULL;
+    for (int i = 0; i < n_loci; i++) {
+        int k = 0;
+        for (int j = 0; j < loci[i].n_seqs; j++) {
+            char *id = sanity_individual_id(loci[i].seq_names[j]);
+            int keep = sample_sel_keeps(samples, id);
+            int dup = 0;
+            for (int s = 0; s < n_seen && !dup; s++) dup = strcmp(seen[s], id) == 0;
+            if (!dup) {
+                seen = (char **)realloc(seen, sizeof(char *) * (size_t)(n_seen + 1));
+                seen[n_seen++] = xdup(id);
+                n_kept += keep;
+            }
+            free(id);
+            if (keep) {
+                loci[i].seq_names[k] = loci[i].seq_names[j];
+                loci[i].seqs[k]      = loci[i].seqs[j];
+                k++;
+            } else {
+                free(loci[i].seq_names[j]);
+                free(loci[i].seqs[j]);
+            }
+        }
+        loci[i].n_seqs = k;
+    }
+    for (int s = 0; s < n_seen; s++) free(seen[s]);
+    free(seen);
+
+    if (sample_sel_report_unmatched(samples, stderr) > 0) return -1;
+    if (n_kept == 0) {
+        fprintf(stderr, "Error: the sample selection keeps none of the %d individuals.\n",
+                n_seen);
+        return -1;
+    }
+    if (!quiet)
+        fprintf(stderr, "Sample selection: keeping %d of %d individuals.\n", n_kept, n_seen);
+    return 0;
+}
+
+/* Imap rows the output keeps. */
+static int imap_row_kept(const FileInfo *imap_fi, const SampleSel *samples, int r)
+{
+    return sample_sel_selects(samples, imap_fi->imap_samples[r]);
+}
+
+/* Name the populations a sample selection emptied: the control file's species
+ * count must drop with them. */
+static void report_emptied_populations(const FileInfo *imap_fi, const SampleSel *samples)
+{
+    if (!imap_fi || !samples || !samples->active) return;
+    for (int r = 0; r < imap_fi->imap_n_entries; r++) {
+        const char *pop = imap_fi->imap_pops[r];
+        int first = 1, any_kept = 0;
+        for (int q = 0; q < imap_fi->imap_n_entries; q++) {
+            if (strcmp(imap_fi->imap_pops[q], pop) != 0) continue;
+            if (q < r) first = 0;
+            if (imap_row_kept(imap_fi, samples, q)) any_kept = 1;
+        }
+        if (first && !any_kept)
+            fprintf(stderr, "Note: population '%s' has no selected samples and is left "
+                            "out of the Imap; lower the control file's species count "
+                            "to match.\n", pop);
+    }
+}
+
 int write_alignment_outputs(const char *out_prefix,
                             LocusAln *loci, int n_loci,
-                            FileInfo *imap_fi,
+                            FileInfo *imap_fi, const SampleSel *samples,
                             int min_length, double max_missing,
                             int min_snps, int keep_invariant,
                             ConversionResult *cr)
@@ -54,6 +142,7 @@ int write_alignment_outputs(const char *out_prefix,
     SanityReport sr; sanity_report_init(&sr);
     int *sane = (int *)calloc((size_t)n_loci, sizeof(int));
     for (int i = 0; i < n_loci; i++) {
+        if (loci[i].n_seqs == 0) continue;   /* every sample deselected */
         sane[i] = (sanity_check_locus(loci[i].name,
                                       loci[i].seq_names, loci[i].seqs,
                                       loci[i].n_seqs, loci[i].length,
@@ -70,7 +159,8 @@ int write_alignment_outputs(const char *out_prefix,
 
     for (int i = 0; i < n_loci; i++) {
         const char *skip = NULL;
-        if (!sane[i])                                 { skip = "sanity_failed"; }
+        if (loci[i].n_seqs == 0)                      { skip = "no_samples"; }
+        if (!skip && !sane[i])                        { skip = "sanity_failed"; }
         if (!skip && loci[i].length < min_length)     { skip = "too_short";          n_too_short++; }
         double miss = compute_missing_frac(loci[i].seqs, loci[i].n_seqs, loci[i].length);
         int    nsnp = count_snps         (loci[i].seqs, loci[i].n_seqs, loci[i].length);
@@ -147,8 +237,10 @@ int write_alignment_outputs(const char *out_prefix,
     if (!f) { perror(path); free(passes); return 1; }
     if (imap_fi) {
         for (int i = 0; i < imap_fi->imap_n_entries; i++) {
+            if (!imap_row_kept(imap_fi, samples, i)) continue;
             fprintf(f, "%s\t%s\n", imap_fi->imap_samples[i], imap_fi->imap_pops[i]);
         }
+        report_emptied_populations(imap_fi, samples);
     }
     fclose(f);
     cr->out_imap = xdup(path);
@@ -194,9 +286,13 @@ int write_alignment_outputs(const char *out_prefix,
                 ids[n_ids++] = id;
             }
         }
-        sanity_check_imap_coverage(ids, n_ids,
-                                   imap_fi->imap_samples, imap_fi->imap_n_entries,
-                                   stderr);
+        /* Only the Imap rows written: deselected samples are not orphans. */
+        char **rows = (char **)malloc(sizeof(char *) * (size_t)(imap_fi->imap_n_entries + 1));
+        int n_rows = 0;
+        for (int r = 0; r < imap_fi->imap_n_entries; r++)
+            if (imap_row_kept(imap_fi, samples, r)) rows[n_rows++] = imap_fi->imap_samples[r];
+        sanity_check_imap_coverage(ids, n_ids, rows, n_rows, stderr);
+        free(rows);
         for (int i = 0; i < n_ids; i++) free(ids[i]);
         free(ids);
     }

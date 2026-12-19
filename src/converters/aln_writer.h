@@ -6,6 +6,7 @@
 
 #include "inspect.h"
 #include "output.h"
+#include "sample_select.h"
 
 double compute_missing_frac(char **seqs, int n_seqs, int locus_len);
 int    count_snps          (char **seqs, int n_seqs, int locus_len);
@@ -46,12 +47,23 @@ typedef struct {
 int write_loci_tsv(const char *out_prefix,
                    const LocusProv *items, int n);
 
+/* Drop the sequences of individuals `samples` does not keep (by the id after
+ * the last '^'), from every locus. A NULL or inactive selection keeps all.
+ * Fails, with messages on stderr, if a selection name matches no individual
+ * or nothing is left. Returns 0 or -1; the loci stay owned by the caller. */
+void free_locus_alns(LocusAln *loci, int n_loci);
+
+int select_alignment_samples(LocusAln *loci, int n_loci, SampleSel *samples,
+                             int quiet);
+
 /* Apply QC filters, write <prefix>.txt and <prefix>.stats.tsv, and emit a
- * BPP-format Imap based on imap_fi. Populates cr with summary information.
+ * BPP-format Imap based on imap_fi, restricted to the individuals `samples`
+ * keeps (NULL: all; the loci must already be filtered by
+ * select_alignment_samples). Populates cr with summary information.
  * `loci` and its strings are freed before return. */
 int write_alignment_outputs(const char *out_prefix,
                             LocusAln *loci, int n_loci,
-                            FileInfo *imap_fi,
+                            FileInfo *imap_fi, const SampleSel *samples,
                             int min_length, double max_missing,
                             int min_snps, int keep_invariant,
                             ConversionResult *cr);

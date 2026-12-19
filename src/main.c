@@ -22,6 +22,7 @@
 #include "cmd_mask.h"
 #include "cmd_check.h"
 #include "converters/converters.h"
+#include "sample_select.h"
 #include "converters/aln_writer.h"
 #include "bam2bpp/bam2bpp.h"
 #include "bam2bpp/vcf_phase.h"
@@ -57,6 +58,7 @@ typedef struct {
     Phasing phasing;
     Caller  caller;
     char  *phased_vcf;
+    SampleSel samples;      /* --samples / --samples-file / --exclude-samples */
 } CLI;
 
 static void print_usage(FILE *fp, const char *prog)
@@ -93,6 +95,19 @@ static void print_usage(FILE *fp, const char *prog)
 "  --reference FILE      Designate FILE as the reference FASTA (skips the\n"
 "                        content-based REFERENCE vs CONTIGS classifier).\n"
 "\n"
+"Sample selection (all workflows; default: every individual):\n"
+"  --samples NAME[,...]  Keep only these individuals (union with --samples-file)\n"
+"  --samples-file FILE   Keep the individuals named in the first column of FILE,\n"
+"                        one per line ('#' comments allowed), so a trimmed copy\n"
+"                        of the Imap works\n"
+"  --exclude-samples NAME[,...]\n"
+"                        Keep every individual except these\n"
+"                        Names are the ids after '^' in sequence names, BAM SM\n"
+"                        tags, or VCF sample columns. A name that matches no\n"
+"                        individual is an error. Locus QC sees only the kept\n"
+"                        individuals, and PREFIX.imap lists only them.\n"
+"\n", BPP_SEQS_VERSION, prog, prog);
+    fprintf(fp,
 "Base calling (BAM/CRAM only):\n"
 "  --caller MODE         consensus (default) or counts\n"
 "                          consensus  samtools/Gap5 Bayesian model: weighs each\n"
@@ -130,8 +145,7 @@ static void print_usage(FILE *fp, const char *prog)
 "  PREFIX.imap           the Imap actually used\n"
 "  PREFIX.stats.tsv      per-locus statistics\n"
 "  PREFIX.loci.tsv       the locus table\n"
-"\n",
-        BPP_SEQS_VERSION, prog, prog);
+"\n");
     fprintf(fp,
 "Safeguards: reads aligned to a different reference than the one supplied, or\n"
 "BAMs aligned to different references as each other, are detected by comparing\n"
@@ -165,7 +179,10 @@ enum {
     OPT_MIN_LENGTH,
     OPT_MAX_MISSING,
     OPT_MIN_SNPS,
-    OPT_KEEP_INV
+    OPT_KEEP_INV,
+    OPT_SAMPLES,
+    OPT_SAMPLES_FILE,
+    OPT_EXCLUDE_SAMPLES
 };
 
 static const struct option LONG_OPTS[] = {
@@ -188,6 +205,9 @@ static const struct option LONG_OPTS[] = {
     {"max-missing",    required_argument, NULL, OPT_MAX_MISSING},
     {"min-snps",       required_argument, NULL, OPT_MIN_SNPS},
     {"keep-invariant", no_argument,       NULL, OPT_KEEP_INV},
+    {"samples",        required_argument, NULL, OPT_SAMPLES},
+    {"samples-file",   required_argument, NULL, OPT_SAMPLES_FILE},
+    {"exclude-samples", required_argument, NULL, OPT_EXCLUDE_SAMPLES},
     {"help",           no_argument,       NULL, 'h'},
     {NULL, 0, NULL, 0}
 };
@@ -215,6 +235,7 @@ static void cli_free(CLI *c)
     free(c->imap_path_arg);
     free(c->reference_path);
     free(c->phased_vcf);
+    sample_sel_free(&c->samples);
 }
 
 static void cli_push_input(CLI *c, const char *path)
@@ -294,6 +315,15 @@ static int parse_cli(int argc, char **argv, CLI *c)
             case OPT_MAX_MISSING: c->max_missing = atof(optarg); break;
             case OPT_MIN_SNPS:   c->min_snps    = atoi(optarg); break;
             case OPT_KEEP_INV:   c->keep_invariant = 1; break;
+            case OPT_SAMPLES:
+                if (sample_sel_add_list(&c->samples, optarg, 0) != 0) return -1;
+                break;
+            case OPT_SAMPLES_FILE:
+                if (sample_sel_add_file(&c->samples, optarg, 0) != 0) return -1;
+                break;
+            case OPT_EXCLUDE_SAMPLES:
+                if (sample_sel_add_list(&c->samples, optarg, 1) != 0) return -1;
+                break;
             case 'h':            print_usage(stdout, argv[0]); exit(0);
             default:             return -1;
         }
@@ -349,15 +379,28 @@ static int run_bam2bpp(const CLI *c, FileInfo **files, int n_files,
         return 1;
     }
 
-    /* Collect BAM paths */
+    /* Collect BAM paths: one individual per BAM/CRAM, named by its sample. */
+    SampleSel *sel = (SampleSel *)&c->samples;
     char **bam_paths = NULL;
-    int n_bams = 0;
+    int n_bams = 0, n_all = 0;
     for (int i = 0; i < n_files; i++) {
         if (files[i]->ft == BS_BAM || files[i]->ft == BS_CRAM) {
+            n_all++;
+            if (!sample_sel_keeps(sel, files[i]->sample_name)) continue;
             bam_paths = realloc(bam_paths, sizeof(char *) * (size_t)(n_bams + 1));
             bam_paths[n_bams++] = strdup(files[i]->path);
         }
     }
+    if (sample_sel_report_unmatched(sel, stderr) > 0 || (sel->active && n_bams == 0)) {
+        if (n_bams == 0 && sel->active)
+            fprintf(stderr, "Error: the sample selection keeps none of the %d BAM/CRAM files.\n",
+                    n_all);
+        for (int i = 0; i < n_bams; i++) free(bam_paths[i]);
+        free(bam_paths);
+        return 1;
+    }
+    if (sel->active && !c->quiet)
+        fprintf(stderr, "Sample selection: keeping %d of %d individuals.\n", n_bams, n_all);
     if (n_bams == 0) { free(bam_paths); return 1; }
 
     /* Build a bam2bpp Args */
@@ -684,10 +727,12 @@ static int run_bam2bpp(const CLI *c, FileInfo **files, int n_files,
      *   PHASE_IUPAC → 1 (each IUPAC het = unphased het, BPP must phase)
      */
     {
-        /* count distinct populations in the Imap */
+        /* count distinct populations in the Imap (among selected samples: a
+         * population the selection empties is not in the written Imap) */
         int n_species = 0;
         char **seen = NULL;
         for (int i = 0; i < n_imap; i++) {
+            if (!sample_sel_selects(&c->samples, imap[i].sample_name)) continue;
             int dup = 0;
             for (int j = 0; j < n_species; j++)
                 if (strcmp(seen[j], imap[i].population) == 0) { dup = 1; break; }
@@ -916,7 +961,8 @@ int main(int argc, char **argv)
                 .min_snps      = cli.min_snps,
                 .keep_invariant = cli.keep_invariant,
                 .quiet         = cli.quiet,
-                .phasing       = cli.phasing
+                .phasing       = cli.phasing,
+                .samples       = &cli.samples
             };
             switch (d->workflow) {
                 case WF_BAM2BPP:

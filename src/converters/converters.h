@@ -4,6 +4,7 @@
 
 #include "inspect.h"
 #include "output.h"
+#include "sample_select.h"
 #include "bam2bpp/bam2bpp.h"   /* for Phasing enum */
 
 typedef struct {
@@ -13,6 +14,7 @@ typedef struct {
     int    keep_invariant;
     int    quiet;
     Phasing phasing;    /* affects gvcf2bpp only for now */
+    SampleSel *samples; /* individuals to keep; NULL or inactive keeps all */
 } ConvertOpts;
 
 /* Each converter writes <prefix>.txt (sequences), <prefix>.imap, and

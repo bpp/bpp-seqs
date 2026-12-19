@@ -192,6 +192,31 @@ list.
 | `--imap FILE` | Imap file (sample → population mapping) |
 | `--reference FILE` | Force FILE to be treated as the reference FASTA, skipping the content-based reference-vs-contigs classifier |
 
+### Sample selection
+
+Applies to every workflow. By default every individual in the data is kept.
+
+| Option | Meaning |
+|--------|---------|
+| `--samples NAME[,…]` | Keep only these individuals (union with `--samples-file`) |
+| `--samples-file FILE` | Keep the individuals named in the first column of FILE, one per line (`#` comments allowed) — so a copy of the Imap trimmed to the wanted rows works |
+| `--exclude-samples NAME[,…]` | Keep every individual except these |
+
+Names are individual ids: the part of a sequence name after `^` (or the whole
+name, in FASTA/PHYLIP/NEXUS), a BAM/CRAM's sample, or a VCF sample column. Under
+`--phasing split` both haplotypes of a sample go together. A name that matches
+no individual is an error, so a typo cannot silently leave someone in (or out).
+`--exclude-samples` cannot be combined with the other two.
+
+Locus QC (`--max-missing`, `--min-snps`) sees only the kept individuals, and
+`PREFIX.imap` lists only them. A population left with no individuals is named
+on stderr: the control file's species count must drop to match.
+
+```sh
+# 90 individuals in the FASTA loci; convert only the 20 listed in keep.imap
+bpp-seqs --out run4 locus_*.fa --imap all.imap --samples-file keep.imap
+```
+
 ### Base calling
 
 Applies to BAM/CRAM input only.
@@ -353,9 +378,10 @@ bpp-seqs windows ref.fa --window-size 500 --min-spacing 10000 \
 
 ### `bpp-seqs extract` — subset an existing BPP file
 
-Reads a BPP sequence file and writes a new one holding a subset of its loci. A
-sibling `<INPUT>.loci.tsv` (if present) supplies source coordinates and is
-filtered to the same subset; `<INPUT>.imap` is copied through unchanged.
+Reads a BPP sequence file and writes a new one holding a subset of its loci
+and/or individuals. A sibling `<INPUT>.loci.tsv` (if present) supplies source
+coordinates and is filtered to the same subset; `<INPUT>.imap` is copied
+through, less any deselected individuals.
 
 ```
 bpp-seqs extract INPUT.txt --out PREFIX [selection ...]
@@ -373,6 +399,9 @@ bpp-seqs extract INPUT.txt --out PREFIX [selection ...]
 | `--min-sites N` | Keep loci with `n_sites` ≥ N |
 | `--max-sites N` | Keep loci with `n_sites` ≤ N |
 | `--invert` | Keep the loci *not* matching the selection |
+| `--samples NAME[,…]` | Keep only these individuals in every kept locus |
+| `--samples-file FILE` | Keep the individuals in FILE's first column (a trimmed Imap works) |
+| `--exclude-samples NAME[,…]` | Keep every individual except these |
 | `--imap FILE` | Use this Imap instead of `<INPUT>.imap` |
 | `--loci-tsv FILE` | Use this provenance instead of `<INPUT>.loci.tsv` |
 | `--json` | Emit a JSON summary on stdout |
@@ -380,6 +409,10 @@ bpp-seqs extract INPUT.txt --out PREFIX [selection ...]
 | `-h`, `--help` | Show help and exit |
 
 At least one selection is required, and the different kinds compose with AND.
+A sample selection on its own keeps every locus; a locus left with no
+sequences is dropped, and as at conversion a name matching no individual is an
+error. Loci are not re-filtered for variation after individuals are removed —
+convert with `--samples` instead if that matters.
 `--range`, `--first`, and `--last` union with each other, and index positions in
 the **input** file — not positions within some other filter's result. Writes
 `PREFIX.txt`, plus `PREFIX.loci.tsv` and `PREFIX.imap` when those sidecars exist.
@@ -390,6 +423,9 @@ bpp-seqs extract run1.txt --chrom chr1 --min-sites 500 --out subset
 
 # A quick 50-locus test set
 bpp-seqs extract run1.txt --first 50 --out smoke
+
+# The same loci without two individuals
+bpp-seqs extract run1.txt --exclude-samples ind7,ind12 --out run1.no7_12
 ```
 
 ### `bpp-seqs mask` — mask unmappable positions per sample

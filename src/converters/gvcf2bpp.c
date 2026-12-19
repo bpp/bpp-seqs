@@ -268,6 +268,35 @@ int convert_gvcf(FileInfo **files, int n_files,
 
     free(gts); free(dps); free(end_arr);
     bcf_destroy(rec);
+
+    /* Select by VCF sample column, so both haplotypes of a sample go together. */
+    int sel_rc = 0;
+    if (opts->samples && opts->samples->active) {
+        int n_keep = 0;
+        int *keep = (int *)calloc((size_t)ns, sizeof(int));
+        for (int s = 0; s < ns; s++) n_keep += keep[s] = sample_sel_keeps(opts->samples, hdr->samples[s]);
+        for (int li = 0; li < n_bls; li++) {
+            int k = 0;
+            for (int j = 0; j < loci[li].n_seqs; j++) {
+                if (keep[j / seqs_per_sample]) {
+                    loci[li].seq_names[k] = loci[li].seq_names[j];
+                    loci[li].seqs[k++]    = loci[li].seqs[j];
+                } else {
+                    free(loci[li].seq_names[j]);
+                    free(loci[li].seqs[j]);
+                }
+            }
+            loci[li].n_seqs = k;
+        }
+        free(keep);
+        if (sample_sel_report_unmatched(opts->samples, stderr) > 0) sel_rc = 1;
+        else if (n_keep == 0) {
+            fprintf(stderr, "Error: the sample selection keeps none of the %d samples.\n", ns);
+            sel_rc = 1;
+        } else if (!opts->quiet) {
+            fprintf(stderr, "Sample selection: keeping %d of %d individuals.\n", n_keep, ns);
+        }
+    }
     bcf_hdr_destroy(hdr);
     hts_close(fp);
     tbx_destroy(tbx);
@@ -275,7 +304,8 @@ int convert_gvcf(FileInfo **files, int n_files,
     for (int i = 0; i < n_bls; i++) { free(bls[i].chrom); free(bls[i].name); }
     free(bls);
 
-    int rc = write_alignment_outputs(out_prefix, loci, n_bls, imap_fi,
+    if (sel_rc) { free_locus_alns(loci, n_bls); return 1; }
+    int rc = write_alignment_outputs(out_prefix, loci, n_bls, imap_fi, opts->samples,
                                      opts->min_length, opts->max_missing,
                                      opts->min_snps, opts->keep_invariant, cr);
     return rc;

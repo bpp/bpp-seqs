@@ -101,7 +101,11 @@ int convert_nexus(FileInfo **files, int n_files,
         return 1;
     }
 
-    return write_alignment_outputs(out_prefix, loci, n_loci_out, imap_fi,
+    if (select_alignment_samples(loci, n_loci_out, opts->samples, opts->quiet) != 0) {
+        free_locus_alns(loci, n_loci_out);
+        return 1;
+    }
+    return write_alignment_outputs(out_prefix, loci, n_loci_out, imap_fi, opts->samples,
                                    opts->min_length, opts->max_missing,
                                    opts->min_snps, opts->keep_invariant, cr);
 }

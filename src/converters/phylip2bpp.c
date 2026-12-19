@@ -296,7 +296,11 @@ int convert_phylip(FileInfo **files, int n_files,
         free(chunk);
     }
 
-    return write_alignment_outputs(out_prefix, all, n_all, imap_fi,
+    if (select_alignment_samples(all, n_all, opts->samples, opts->quiet) != 0) {
+        free_locus_alns(all, n_all);
+        return 1;
+    }
+    return write_alignment_outputs(out_prefix, all, n_all, imap_fi, opts->samples,
                                    opts->min_length, opts->max_missing,
                                    opts->min_snps, opts->keep_invariant, cr);
 }

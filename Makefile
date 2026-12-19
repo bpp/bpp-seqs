@@ -74,6 +74,7 @@ SRCS := \
   src/cmd_mask.c \
   src/cmd_check.c \
   src/lineio.c \
+  src/sample_select.c \
   src/bam2bpp/pileup.c \
   src/bam2bpp/genotype.c \
   src/bam2bpp/locus.c \

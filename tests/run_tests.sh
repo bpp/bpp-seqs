@@ -1695,6 +1695,94 @@ t_parser_warns_malformed() {
 }
 run "114. the BPP parser warns instead of silently stopping at a malformed locus" t_parser_warns_malformed
 
+# ── Sample selection (--samples / --samples-file / --exclude-samples) ──────
+# Locus headers ("<n_seqs> <n_sites>") of a BPP file, one n_seqs per line.
+nseqs() { awk 'NF==2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {print $1}' "$1" | sort -u; }
+
+t_samples_fasta() {
+    "$bin" --quiet --keep-invariant --samples ind1,ind3 --out "$tmp/ss1" \
+        "$data/msa1.fa" "$data/msa2.fa" "$data/imap.txt" >/dev/null 2>&1 || return 1
+    [[ "$(nseqs "$tmp/ss1.txt")" == 2 ]] &&
+    grep -q '^\^ind1 ' "$tmp/ss1.txt" && grep -q '^\^ind3 ' "$tmp/ss1.txt" &&
+    ! grep -q '^\^ind2 ' "$tmp/ss1.txt" &&
+    [[ "$(cut -f1 "$tmp/ss1.imap" | tr '\n' ' ')" == "ind1 ind3 " ]]
+}
+run "115. --samples keeps only the named individuals and trims the Imap" t_samples_fasta
+
+t_samples_file_imap() {
+    grep popB "$data/imap.txt" > "$tmp/popB.imap"
+    "$bin" --keep-invariant --samples-file "$tmp/popB.imap" --out "$tmp/ss2" \
+        "$data/msa1.fa" "$data/msa2.fa" "$data/imap.txt" >/dev/null 2>"$tmp/ss2.err" || return 1
+    [[ "$(nseqs "$tmp/ss2.txt")" == 2 ]] &&
+    ! grep -q popA "$tmp/ss2.imap" &&
+    grep -q "population 'popA' has no selected samples" "$tmp/ss2.err" &&
+    grep -q "keeping 2 of 4 individuals" "$tmp/ss2.err" &&
+    ! grep -q "Imap entry 'ind1' has no matching sequence" "$tmp/ss2.err"
+}
+run "116. --samples-file takes a trimmed Imap and names emptied populations" t_samples_file_imap
+
+t_exclude_samples() {
+    "$bin" --quiet --keep-invariant --exclude-samples ind2 --out "$tmp/ss3" \
+        "$data/aln.phy" "$data/imap.txt" >/dev/null 2>&1 || return 1
+    [[ "$(nseqs "$tmp/ss3.txt")" == 3 ]] && ! grep -q '^\^ind2 ' "$tmp/ss3.txt" &&
+    ! grep -q '^ind2' "$tmp/ss3.imap"
+}
+run "117. --exclude-samples drops the named individuals (PHYLIP)" t_exclude_samples
+
+t_samples_nexus() {
+    "$bin" --quiet --keep-invariant --min-length 1 --samples ind1,ind2,ind4 --out "$tmp/ss4" \
+        "$data/aln.nex" "$data/imap.txt" >/dev/null 2>&1 || return 1
+    [[ "$(nseqs "$tmp/ss4.txt")" == 3 ]] && ! grep -q '^\^ind3 ' "$tmp/ss4.txt"
+}
+run "118. --samples applies to NEXUS input" t_samples_nexus
+
+t_samples_typo() {
+    "$bin" --keep-invariant --samples ind1,ind9 --out "$tmp/ss5" \
+        "$data/msa1.fa" "$data/imap.txt" >/dev/null 2>"$tmp/ss5.err" && return 1
+    grep -q "selected sample 'ind9' matches no sample" "$tmp/ss5.err" && [[ ! -f "$tmp/ss5.txt" ]]
+}
+run "119. a selected name matching no individual is an error" t_samples_typo
+
+t_samples_mixed() {
+    "$bin" --samples ind1 --exclude-samples ind2 --out "$tmp/ss6" \
+        "$data/msa1.fa" "$data/imap.txt" >/dev/null 2>"$tmp/ss6.err" && return 1
+    grep -q "cannot be combined" "$tmp/ss6.err"
+}
+run "120. --samples and --exclude-samples cannot be combined" t_samples_mixed
+
+t_samples_bam() {
+    "$bin" --quiet --samples ind1,ind2,ind3 --out "$tmp/ss7" \
+        "$data/ind1.bam" "$data/ind2.bam" "$data/ind3.bam" "$data/ind4.bam" \
+        "$data/test_ref.fa" "$data/loci.bed" "$data/imap.txt" >/dev/null 2>&1 || return 1
+    [[ "$(nseqs "$tmp/ss7.txt")" == 3 ]] && ! grep -q 'ind4' "$tmp/ss7.txt" "$tmp/ss7.imap"
+}
+run "121. --samples selects BAMs by sample name" t_samples_bam
+
+t_samples_gvcf_split() {
+    "$bin" --quiet --keep-invariant --phasing split --exclude-samples ind1 --out "$tmp/ss8" \
+        "$data/tiny.g.vcf.gz" "$data/loci.bed" "$data/imap.txt" >/dev/null 2>&1 || return 1
+    # three samples, two haplotypes each; both of ind1's are gone
+    [[ "$(nseqs "$tmp/ss8.txt")" == 6 ]] && ! grep -q '^\^ind1_' "$tmp/ss8.txt"
+}
+run "122. --exclude-samples drops both haplotypes of a gVCF sample" t_samples_gvcf_split
+
+t_extract_samples() {
+    "$bin" --quiet --keep-invariant --out "$tmp/ss9" \
+        "$data/msa1.fa" "$data/msa2.fa" "$data/imap.txt" >/dev/null 2>&1 || return 1
+    "$bin" extract "$tmp/ss9.txt" --samples ind1,ind3 --out "$tmp/ss9x" --quiet || return 1
+    "$bin" --quiet --keep-invariant --samples ind1,ind3 --out "$tmp/ss9c" \
+        "$data/msa1.fa" "$data/msa2.fa" "$data/imap.txt" >/dev/null 2>&1 || return 1
+    diff -q <(tr -s ' ' < "$tmp/ss9x.txt") <(tr -s ' ' < "$tmp/ss9c.txt") >/dev/null &&
+    diff -q "$tmp/ss9x.imap" "$tmp/ss9c.imap" >/dev/null
+}
+run "123. extract --samples matches selecting at conversion time" t_extract_samples
+
+t_extract_samples_typo() {
+    "$bin" extract "$tmp/ss9.txt" --exclude-samples nobody --out "$tmp/ss10" 2>"$tmp/ss10.err" >/dev/null && return 1
+    grep -q "excluded sample 'nobody' matches no sample" "$tmp/ss10.err"
+}
+run "124. extract rejects a sample name matching no individual" t_extract_samples_typo
+
 # ── Summary ───────────────────────────────────────────────────────────────
 echo
 if [ "$skip" -gt 0 ]; then

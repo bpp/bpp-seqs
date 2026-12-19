@@ -4,6 +4,7 @@
 #include "bpp_parser.h"
 #include "converters/aln_writer.h"
 #include "json_writer.h"
+#include "sample_select.h"
 
 #include <ctype.h>
 #include <getopt.h>
@@ -18,9 +19,9 @@ static void print_help(FILE *fp)
 "Usage: bpp-seqs extract INPUT.txt --out PREFIX [selection ...]\n"
 "\n"
 "Read a BPP-format sequence file and write a new one containing a\n"
-"subset of its loci.  A sibling <INPUT>.loci.tsv (if present) is used\n"
-"to match by source coordinates and is filtered to the same subset.\n"
-"<INPUT>.imap is copied through unchanged.\n"
+"subset of its loci and/or individuals.  A sibling <INPUT>.loci.tsv (if\n"
+"present) is used to match by source coordinates and is filtered to the\n"
+"same subset.  <INPUT>.imap is copied through, less any deselected samples.\n"
 "\n"
 "Required:\n"
 "  INPUT.txt                BPP sequence file produced by `bpp-seqs`\n"
@@ -41,6 +42,16 @@ static void print_help(FILE *fp)
 "  --max-sites N            keep loci with n_sites <= N\n"
 "  --invert                 keep loci NOT matching the selection\n"
 "\n"
+"Sample selection (applies to every kept locus; alone, it keeps all loci):\n"
+"  --samples NAME[,NAME...] keep only these individuals (the id after '^')\n"
+"  --samples-file FILE      keep the individuals in FILE's first column,\n"
+"                           one per line, so a trimmed Imap works\n"
+"  --exclude-samples NAME[,NAME...]\n"
+"                           keep every individual except these\n"
+"                           A name matching no individual is an error. A\n"
+"                           locus left with no sequences is dropped. Loci are\n"
+"                           not re-filtered for variation.\n"
+"\n"
 "Sidecar overrides (auto-detected by default):\n"
 "  --imap FILE              use this Imap instead of <INPUT>.imap\n"
 "  --loci-tsv FILE          use this provenance instead of <INPUT>.loci.tsv\n"
@@ -53,7 +64,7 @@ static void print_help(FILE *fp)
 "Outputs:\n"
 "  PREFIX.txt               the subset BPP sequence file\n"
 "  PREFIX.loci.tsv          provenance for the kept loci (if input had one)\n"
-"  PREFIX.imap              copied from the input's Imap (if one was found)\n"
+"  PREFIX.imap              the input's Imap, less deselected samples\n"
 "\n"
 "Example: every chr1 locus with at least 500 sites\n"
 "  bpp-seqs extract run1.txt --chrom chr1 --min-sites 500 --out subset\n");
@@ -253,7 +264,8 @@ static int write_bpp_subset(const char *prefix, BppLocus *loci, int n_loci, int 
 enum {
     OPT_OUT = 256, OPT_LOCI, OPT_LOCI_FILE, OPT_RANGE,
     OPT_FIRST, OPT_LAST, OPT_CHROM, OPT_MIN_SITES, OPT_MAX_SITES,
-    OPT_INVERT, OPT_IMAP, OPT_LOCI_TSV, OPT_JSON, OPT_QUIET
+    OPT_INVERT, OPT_IMAP, OPT_LOCI_TSV, OPT_JSON, OPT_QUIET,
+    OPT_SAMPLES, OPT_SAMPLES_FILE, OPT_EXCLUDE_SAMPLES
 };
 
 static const struct option LONG_OPTS[] = {
@@ -271,13 +283,78 @@ static const struct option LONG_OPTS[] = {
     {"loci-tsv",   required_argument, NULL, OPT_LOCI_TSV},
     {"json",       no_argument,       NULL, OPT_JSON},
     {"quiet",      no_argument,       NULL, OPT_QUIET},
+    {"samples",    required_argument, NULL, OPT_SAMPLES},
+    {"samples-file", required_argument, NULL, OPT_SAMPLES_FILE},
+    {"exclude-samples", required_argument, NULL, OPT_EXCLUDE_SAMPLES},
     {"help",       no_argument,       NULL, 'h'},
     {NULL, 0, NULL, 0}
 };
 
+/* Drop the deselected individuals' sequences from every locus. A locus left
+ * empty is marked not kept. Returns the number of individuals kept, or -1
+ * if a selection name matched nothing. */
+static int apply_sample_selection(SampleSel *ss, BppLocus *loci, int n_loci,
+                                  int *keep, int *n_seen_out)
+{
+    char **seen = NULL; int n_seen = 0, n_kept = 0;
+    for (int i = 0; i < n_loci; i++) {
+        int k = 0;
+        for (int j = 0; j < loci[i].n_seqs; j++) {
+            const char *id = loci[i].ids[j];
+            int in = sample_sel_keeps(ss, id);
+            int dup = 0;
+            for (int s = 0; s < n_seen && !dup; s++) dup = strcmp(seen[s], id) == 0;
+            if (!dup) {
+                seen = realloc(seen, sizeof(char *) * (size_t)(n_seen + 1));
+                seen[n_seen++] = strdup(id);
+                n_kept += in;
+            }
+            if (in) {
+                loci[i].seq_names[k] = loci[i].seq_names[j];
+                loci[i].ids[k]       = loci[i].ids[j];
+                loci[i].seqs[k]      = loci[i].seqs[j];
+                k++;
+            } else {
+                free(loci[i].seq_names[j]); free(loci[i].ids[j]); free(loci[i].seqs[j]);
+            }
+        }
+        loci[i].n_seqs = k;
+        if (k == 0) keep[i] = 0;
+    }
+    for (int s = 0; s < n_seen; s++) free(seen[s]);
+    free(seen);
+    *n_seen_out = n_seen;
+    if (sample_sel_report_unmatched(ss, stderr) > 0) return -1;
+    return n_kept;
+}
+
+/* Copy an Imap, leaving out deselected samples' rows. */
+static int write_selected_imap(const char *src, const char *dst, const SampleSel *ss)
+{
+    FILE *in = fopen(src, "r");
+    if (!in) return -1;
+    FILE *out = fopen(dst, "w");
+    if (!out) { fclose(in); return -1; }
+    char *line = NULL; size_t cap = 0;
+    while (getline(&line, &cap, in) >= 0) {
+        char *b = line;
+        while (*b == ' ' || *b == '\t') b++;
+        size_t n = strcspn(b, " \t\r\n");
+        char save = b[n]; b[n] = '\0';
+        int keep = (n == 0 || *b == '#') || sample_sel_selects(ss, b);
+        b[n] = save;
+        if (keep) fputs(line, out);
+    }
+    free(line);
+    fclose(in);
+    fclose(out);
+    return 0;
+}
+
 int cmd_extract(int argc, char **argv)
 {
     Selection sel; sel_init(&sel);
+    SampleSel samples; sample_sel_init(&samples);
     char *out_prefix = NULL;
     char *range_spec = NULL;
     char *imap_override = NULL;
@@ -314,8 +391,17 @@ int cmd_extract(int argc, char **argv)
             case OPT_LOCI_TSV:   loci_tsv_override = strdup(optarg); break;
             case OPT_JSON:       json_mode = 1; break;
             case OPT_QUIET:      quiet = 1; break;
-            case 'h':            print_help(stdout); sel_free(&sel); free(out_prefix); return 0;
-            default:             print_help(stderr); sel_free(&sel); free(out_prefix); return 1;
+            case OPT_SAMPLES:
+            case OPT_SAMPLES_FILE:
+            case OPT_EXCLUDE_SAMPLES: {
+                int rc = opt == OPT_SAMPLES_FILE
+                    ? sample_sel_add_file(&samples, optarg, 0)
+                    : sample_sel_add_list(&samples, optarg, opt == OPT_EXCLUDE_SAMPLES);
+                if (rc != 0) { sample_sel_free(&samples); sel_free(&sel); sample_sel_free(&samples); free(out_prefix); return 1; }
+                break;
+            }
+            case 'h':            print_help(stdout); sel_free(&sel); sample_sel_free(&samples); free(out_prefix); return 0;
+            default:             print_help(stderr); sel_free(&sel); sample_sel_free(&samples); free(out_prefix); return 1;
         }
     }
 
@@ -323,26 +409,27 @@ int cmd_extract(int argc, char **argv)
     if (optind >= argc) {
         fprintf(stderr, "Error: missing INPUT.txt argument.\n");
         print_help(stderr);
-        sel_free(&sel); free(out_prefix);
+        sel_free(&sel); sample_sel_free(&samples); free(out_prefix);
         return 1;
     }
     const char *input_path = argv[optind];
 
     if (!out_prefix) {
         fprintf(stderr, "Error: --out PREFIX is required.\n");
-        sel_free(&sel);
+        sel_free(&sel); sample_sel_free(&samples);
         return 1;
     }
 
-    int have_any_selector =
+    int have_locus_selector =
         sel.have_name_filter || sel.have_index_filter || range_spec ||
         sel.first_n > 0 || sel.last_n > 0 || sel.chrom ||
         sel.min_sites > 0 || sel.max_sites > 0;
-    if (!have_any_selector) {
+    if (!have_locus_selector && !samples.active) {
         fprintf(stderr, "Error: at least one selection flag is required.\n"
                         "       (--loci, --loci-file, --range, --first, --last,\n"
-                        "        --chrom, --min-sites, or --max-sites)\n");
-        sel_free(&sel); free(out_prefix);
+                        "        --chrom, --min-sites, --max-sites, --samples,\n"
+                        "        --samples-file, or --exclude-samples)\n");
+        sel_free(&sel); sample_sel_free(&samples); free(out_prefix);
         return 1;
     }
 
@@ -351,7 +438,7 @@ int cmd_extract(int argc, char **argv)
     BppLocus *loci = bpp_parse_file(input_path, &n_loci);
     if (!loci || n_loci == 0) {
         fprintf(stderr, "Error: no loci parsed from '%s'\n", input_path);
-        sel_free(&sel); free(out_prefix); free(range_spec);
+        sel_free(&sel); sample_sel_free(&samples); free(out_prefix); free(range_spec);
         free(imap_override); free(loci_tsv_override);
         return 1;
     }
@@ -375,7 +462,7 @@ int cmd_extract(int argc, char **argv)
     if (sel.chrom && !have_tsv) {
         fprintf(stderr, "Error: --chrom requires <INPUT>.loci.tsv (or --loci-tsv).\n");
         bpp_loci_free(loci, n_loci);
-        sel_free(&sel); free(out_prefix); free(range_spec);
+        sel_free(&sel); sample_sel_free(&samples); free(out_prefix); free(range_spec);
         free(tsv_path); free(imap_path);
         free(imap_override); free(loci_tsv_override);
         return 1;
@@ -385,16 +472,32 @@ int cmd_extract(int argc, char **argv)
     int *keep = (int *)calloc((size_t)n_loci, sizeof(int));
     int n_kept = 0;
     for (int i = 0; i < n_loci; i++) {
-        int m = sel_matches(&sel, &loci[i], i + 1);
-        keep[i] = sel.invert ? !m : m;
-        if (keep[i]) n_kept++;
+        int m = have_locus_selector ? sel_matches(&sel, &loci[i], i + 1) : 1;
+        keep[i] = (have_locus_selector && sel.invert) ? !m : m;
     }
+    int n_ind_kept = -1, n_ind_seen = 0;
+    if (samples.active) {
+        n_ind_kept = apply_sample_selection(&samples, loci, n_loci, keep, &n_ind_seen);
+        if (n_ind_kept <= 0) {
+            if (n_ind_kept == 0)
+                fprintf(stderr, "Error: the sample selection keeps none of the %d individuals.\n",
+                        n_ind_seen);
+            free(keep);
+            bpp_loci_free(loci, n_loci);
+            sample_sel_free(&samples);
+            sel_free(&sel); sample_sel_free(&samples); free(out_prefix); free(range_spec);
+            free(tsv_path); free(imap_path);
+            free(imap_override); free(loci_tsv_override);
+            return 1;
+        }
+    }
+    for (int i = 0; i < n_loci; i++) n_kept += keep[i];
 
     if (n_kept == 0) {
         fprintf(stderr, "Error: selection matched no loci.\n");
         free(keep);
         bpp_loci_free(loci, n_loci);
-        sel_free(&sel); free(out_prefix); free(range_spec);
+        sel_free(&sel); sample_sel_free(&samples); free(out_prefix); free(range_spec);
         free(tsv_path); free(imap_path);
         free(imap_override); free(loci_tsv_override);
         return 1;
@@ -403,7 +506,7 @@ int cmd_extract(int argc, char **argv)
     /* Write outputs. */
     if (write_bpp_subset(out_prefix, loci, n_loci, keep) != 0) {
         free(keep); bpp_loci_free(loci, n_loci);
-        sel_free(&sel); free(out_prefix); free(range_spec);
+        sel_free(&sel); sample_sel_free(&samples); free(out_prefix); free(range_spec);
         free(tsv_path); free(imap_path);
         free(imap_override); free(loci_tsv_override);
         return 1;
@@ -440,7 +543,8 @@ int cmd_extract(int argc, char **argv)
     /* Pass-through imap */
     if (have_imap) {
         char p[1024]; snprintf(p, sizeof(p), "%s.imap", out_prefix);
-        copy_file(imap_path, p);
+        if (samples.active) write_selected_imap(imap_path, p, &samples);
+        else                copy_file(imap_path, p);
         out_imap = strdup(p);
     }
 
@@ -454,6 +558,10 @@ int cmd_extract(int argc, char **argv)
         jw_kv_int (&w, "n_loci_dropped", n_loci - n_kept);
         jw_kv_bool(&w, "had_loci_tsv",  have_tsv);
         jw_kv_bool(&w, "had_imap",      have_imap);
+        if (samples.active) {
+            jw_kv_int(&w, "n_samples_input", n_ind_seen);
+            jw_kv_int(&w, "n_samples_kept",  n_ind_kept);
+        }
         jw_key(&w, "output_files"); jw_obj_open(&w);
         char p[1024]; snprintf(p, sizeof(p), "%s.txt", out_prefix);
         jw_kv_str(&w, "sequences", p);
@@ -467,14 +575,18 @@ int cmd_extract(int argc, char **argv)
         fprintf(stdout,
             "bpp-seqs extract: kept %d / %d loci from %s\n"
             "  %s  BPP sequence file\n", n_kept, n_loci, input_path, p);
+        if (samples.active)
+            fprintf(stdout, "  kept %d / %d individuals\n", n_ind_kept, n_ind_seen);
         if (out_tsv)  fprintf(stdout, "  %s  per-locus provenance\n", out_tsv);
-        if (out_imap) fprintf(stdout, "  %s  Imap (copied unchanged)\n", out_imap);
+        if (out_imap) fprintf(stdout, "  %s  Imap%s\n", out_imap,
+                              samples.active ? " (selected samples)" : " (copied unchanged)");
     }
 
     free(out_txt); free(out_imap); free(out_tsv);
     free(keep);
     bpp_loci_free(loci, n_loci);
-    sel_free(&sel);
+    sample_sel_free(&samples);
+    sel_free(&sel); sample_sel_free(&samples);
     free(out_prefix); free(range_spec);
     free(tsv_path); free(imap_path);
     free(imap_override); free(loci_tsv_override);
