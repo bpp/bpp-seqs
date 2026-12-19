@@ -27,7 +27,7 @@
 #include "bam2bpp/bam2bpp.h"
 #include "bam2bpp/vcf_phase.h"
 
-#define BPP_SEQS_VERSION "0.3.1"
+#define BPP_SEQS_VERSION "0.4.0"
 
 /* ────────────────────────────────────────────────────────────────────────
  * CLI options
