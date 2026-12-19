@@ -615,6 +615,13 @@ static void inspect_bam_header(sam_hdr_t *hdr, FileInfo *fi, int is_cram)
     }
 }
 
+static const char *g_cram_reference = NULL;
+
+void inspect_set_cram_reference(const char *path)
+{
+    g_cram_reference = path;
+}
+
 static void inspect_bam_reads(samFile *sf, sam_hdr_t *hdr, FileInfo *fi)
 {
     bam1_t *b = bam_init1();
@@ -635,6 +642,16 @@ static void inspect_bam_reads(samFile *sf, sam_hdr_t *hdr, FileInfo *fi)
         total_len += b->core.l_qseq;
     }
     bam_destroy1(b);
+
+    if (rc < -1) {
+        /* Not end-of-file: the reads could not be decoded. For a CRAM that
+         * almost always means its reference could not be found. */
+        file_info_add_warning(fi, "READS_UNREADABLE", "error",
+            fi->ft == BS_CRAM
+              ? "Could not decode reads. A CRAM needs the reference it was compressed "
+                "against: supply that reference FASTA (with its .fai) as an input."
+              : "Could not decode reads; the file may be truncated or corrupt.");
+    }
 
     fi->n_reads_sampled = n_sampled;
     fi->read_length_mean = n_sampled ? (int)(total_len / n_sampled) : 0;
@@ -669,6 +686,8 @@ static void inspect_bam(const char *path, FileInfo *fi, int is_cram)
         file_info_add_warning(fi, "OPEN_FAILED", "error", "Could not open BAM/CRAM file with htslib.");
         return;
     }
+    if (is_cram && g_cram_reference)
+        hts_set_fai_filename(sf, g_cram_reference);
     sam_hdr_t *hdr = sam_hdr_read(sf);
     if (!hdr) {
         file_info_add_warning(fi, "HEADER_READ_FAILED", "error", "Could not read BAM/CRAM header.");

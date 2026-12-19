@@ -399,7 +399,7 @@ static int run_bam2bpp(const CLI *c, FileInfo **files, int n_files,
     ImapEntry *imap = load_imap(a.imap_path, &n_imap);
     if (!imap) { fai_destroy(fai); goto fail; }
 
-    BamFile **bams = open_bams(a.bam_paths, a.n_bams, a.max_depth);
+    BamFile **bams = open_bams(a.bam_paths, a.n_bams, a.max_depth, a.ref_path);
     if (!bams) { fai_destroy(fai); goto fail; }
 
     /* Initial per-sample phasing mirrors the global mode; the VCF
@@ -823,32 +823,47 @@ int main(int argc, char **argv)
     cli_init(&cli);
     if (parse_cli(argc, argv, &cli) != 0) { cli_free(&cli); return 1; }
 
-    /* --- Inspect every input --- */
+    /* --- Inspect every input ---
+     * CRAMs go last: their reads cannot be decoded without the reference they
+     * were compressed against, and which input is the reference is only known
+     * once the others have been inspected. */
     FileInfo **files = (FileInfo **)calloc((size_t)cli.n_inputs, sizeof(FileInfo *));
-    for (int i = 0; i < cli.n_inputs; i++) {
-        files[i] = inspect_file(cli.inputs[i]);
-        if (!files[i]) {
-            fprintf(stderr, "Error: cannot open or read '%s'\n", cli.inputs[i]);
-            for (int j = 0; j < i; j++) file_info_free(files[j]);
-            free(files); cli_free(&cli);
-            return 1;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            /* --- Apply --reference override (force a multi-seq FASTA to REFERENCE) --- */
+            if (cli.reference_path) {
+                FileInfo *ref_fi = NULL;
+                for (int i = 0; i < cli.n_inputs; i++) {
+                    if (files[i] && strcmp(cli.inputs[i], cli.reference_path) == 0) {
+                        ref_fi = files[i]; break;
+                    }
+                }
+                if (!ref_fi) {
+                    fprintf(stderr, "Error: --reference '%s' was not inspected (not in input list?)\n",
+                            cli.reference_path);
+                } else if (file_info_force_reference(ref_fi) != 0) {
+                    fprintf(stderr, "Error: --reference '%s' is not a FASTA (detected: %s)\n",
+                            cli.reference_path, file_type_name(ref_fi->ft));
+                }
+            }
+            FileInfo *ref_fi = NULL;
+            for (int i = 0; i < cli.n_inputs && !ref_fi; i++)
+                if (files[i] && files[i]->ft == BS_FASTA_REFERENCE) ref_fi = files[i];
+            inspect_set_cram_reference(ref_fi ? ref_fi->path : NULL);
         }
-    }
-
-    /* --- Apply --reference override (force a multi-seq FASTA to REFERENCE) --- */
-    if (cli.reference_path) {
-        FileInfo *ref_fi = NULL;
         for (int i = 0; i < cli.n_inputs; i++) {
-            if (strcmp(cli.inputs[i], cli.reference_path) == 0) { ref_fi = files[i]; break; }
-        }
-        if (!ref_fi) {
-            fprintf(stderr, "Error: --reference '%s' was not inspected (not in input list?)\n",
-                    cli.reference_path);
-        } else if (file_info_force_reference(ref_fi) != 0) {
-            fprintf(stderr, "Error: --reference '%s' is not a FASTA (detected: %s)\n",
-                    cli.reference_path, file_type_name(ref_fi->ft));
+            int is_cram = detect_file_type(cli.inputs[i]) == BS_CRAM;
+            if (is_cram != pass) continue;
+            files[i] = inspect_file(cli.inputs[i]);
+            if (!files[i]) {
+                fprintf(stderr, "Error: cannot open or read '%s'\n", cli.inputs[i]);
+                for (int j = 0; j < cli.n_inputs; j++) file_info_free(files[j]);
+                free(files); cli_free(&cli);
+                return 1;
+            }
         }
     }
+    inspect_set_cram_reference(NULL);
 
     /* --- Cross-validate --- */
     CrossValidation *cv = cross_validate(files, cli.n_inputs);

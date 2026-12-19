@@ -170,6 +170,11 @@ typedef struct FileInfo {
 
 FileInfo *inspect_file(const char *path);
 
+/* Reference FASTA used to decode CRAM reads in later inspect_file() calls, in
+ * place of the path the CRAM header names (NULL restores that). The string is
+ * borrowed, not copied. */
+void      inspect_set_cram_reference(const char *path);
+
 /* Content-based type detection alone, without the per-type inspection
  * inspect_file() runs (which, for a large sequence file, means several full
  * passes). FASTA is reported as BS_FASTA_MSA; only inspection refines it. */

@@ -357,6 +357,28 @@ t_cram() {
 }
 run "24. CRAM input round-trips byte-identical to BAM" t_cram
 
+# ind2-4.cram do not embed their reference; their headers name it by a path
+# (UR:/Users/...) that exists only on the machine that made them. Decoding
+# must use the reference given on the command line. REF_PATH/REF_CACHE are
+# pointed nowhere so htslib cannot find it by MD5 in a cache or online.
+t_cram_external_ref() {
+    [[ -f "$data/ind4.cram" ]] || return 0
+    REF_PATH=/nonexistent REF_CACHE="$tmp/no-ref-cache" "$bin" --quiet --out "$tmp/cr4" \
+        "$data/ind1.cram" "$data/ind2.cram" "$data/ind3.cram" "$data/ind4.cram" \
+        "$data/test_ref.fa" "$data/loci.bed" "$data/imap.txt" >/dev/null 2>&1 || return 1
+    diff -q "$tmp/cr4.txt" "$data/test_out.txt" >/dev/null
+}
+run "24b. CRAMs decode against the given reference, not the path in their header" t_cram_external_ref
+
+# Without a reference, an undecodable CRAM is reported, not shown as 0% mapped
+t_cram_no_ref() {
+    [[ -f "$data/ind2.cram" ]] || return 0
+    REF_PATH=/nonexistent REF_CACHE="$tmp/no-ref-cache" "$bin" --json --dry-run \
+        "$data/ind2.cram" "$data/loci.bed" "$data/imap.txt" 2>/dev/null \
+        | grep -q '"READS_UNREADABLE"'
+}
+run "24c. a CRAM whose reference is unavailable reports READS_UNREADABLE" t_cram_no_ref
+
 # Workflow advisory for VCF-not-recommended
 t_vcf_advisory() {
     # Re-use the gVCF fixture but trick the workflow by giving VCF (not gVCF).

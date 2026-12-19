@@ -105,7 +105,7 @@ static char *extract_sample_name(sam_hdr_t *hdr, const char *path)
  * Open / close BAMs
  * ---------------------------------------------------------------------- */
 
-BamFile **open_bams(char **paths, int n, int max_depth)
+BamFile **open_bams(char **paths, int n, int max_depth, const char *ref_path)
 {
     (void)max_depth;   /* used per-locus in bam_mplp_set_maxcnt */
 
@@ -122,6 +122,17 @@ BamFile **open_bams(char **paths, int n, int max_depth)
         if (!b->fp) {
             fprintf(stderr, "Error: cannot open BAM '%s': ", paths[i]);
             perror(NULL);
+            goto fail;
+        }
+
+        /* A CRAM stores bases as differences from its reference, and names
+         * that reference by a path (UR) from the machine that wrote it. Use
+         * the reference we were given instead, or every CRAM made elsewhere
+         * fails to decode. Contig lengths were already checked against it. */
+        if (ref_path && hts_get_format(b->fp)->format == cram &&
+            hts_set_fai_filename(b->fp, ref_path) != 0) {
+            fprintf(stderr, "Error: cannot use '%s' as the reference for CRAM '%s'\n",
+                    ref_path, paths[i]);
             goto fail;
         }
 

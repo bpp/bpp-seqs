@@ -65,6 +65,10 @@ inspects. Only contigs present in both are compared, so a BAM sliced out of a
 whole-genome alignment may keep all its `@SQ` lines while the reference to hand
 is a single chromosome.
 
+CRAM reads are decoded against the reference FASTA you supply, not the path
+recorded in the CRAM header (which usually exists only on the machine that
+wrote it). A CRAM given without a reference is reported as `READS_UNREADABLE`.
+
 A `--phased-vcf` is reconciled against the BAMs too. It arrives by flag rather
 than positionally, so it is checked separately from the inputs above — adding it
 to the input set would change which workflow is selected. A VCF that does not
@@ -88,7 +92,8 @@ Files may be given in any order; type is detected from content, not extension.
 
 Subcommands sit alongside this flow: `bpp-seqs windows` builds a BED of
 candidate loci when you don't have one, `bpp-seqs extract` subsets an
-already-converted BPP file, and `bpp-seqs check` verifies a sequence file's
+already-converted BPP file, `bpp-seqs mask` blanks positions outside each
+sample's mappability mask, and `bpp-seqs check` verifies a sequence file's
 locus, sequence and site counts. See [Subcommands](#subcommands).
 
 ## Input formats and the workflow each selects
@@ -385,6 +390,54 @@ bpp-seqs extract run1.txt --chrom chr1 --min-sites 500 --out subset
 
 # A quick 50-locus test set
 bpp-seqs extract run1.txt --first 50 --out smoke
+```
+
+### `bpp-seqs mask` — mask unmappable positions per sample
+
+Replaces positions outside a sample's mappability mask with `N` in an existing
+BPP sequence file. Short reads cannot be placed uniquely across repeats and
+segmental duplications: reads from a paralogous locus map to the wrong place
+and bring the differences between the paralogs with them, which looks like a
+clean heterozygote at good depth and base quality. No base caller can reject
+that — the mapper made the error, not the sequencer — so it has to be masked
+using precomputed mappability tracks.
+
+```
+bpp-seqs mask INPUT.txt --masks FILE --out PREFIX [options]
+```
+
+Masking is **per site, per sample**, not per locus. Each genome has its own
+coverage and so its own callable set, while loci are shared across samples;
+writing `N` lets one sample be missing where another has data. BPP reads `N` as
+missing data provided the control file sets `cleandata = 0`.
+
+`--masks` is a two-column file, `<sample> <TAB> <path to BED>`. Each BED lists
+the positions that **pass** (the convention of the 1000 Genomes accessibility
+masks and the archaic-genome filter BEDs); anything outside them becomes `N`.
+Samples not named in `--masks` are copied through unchanged — that is how to
+leave panel-phased samples alone, whose bases came from a VCF rather than from
+read mapping.
+
+The input's `<INPUT>.loci.tsv` is required: without each locus's source
+coordinates there is no way to know which genome positions its columns
+describe.
+
+| Option | Meaning |
+|--------|---------|
+| `--masks FILE` | Sample → mask-BED table (required) |
+| `--out PREFIX` | Output file prefix (required) |
+| `--max-missing FLOAT` | After masking, drop loci whose missing fraction exceeds this. Off by default — but masking runs after the conversion's QC, so without it the surviving locus set no longer means what the conversion reported |
+| `--loci-tsv FILE` | Use this provenance instead of `<INPUT>.loci.tsv` |
+| `--imap FILE` | Use this Imap instead of `<INPUT>.imap` |
+| `--json` | Emit a JSON summary on stdout |
+| `--quiet` | Suppress stderr progress |
+| `-h`, `--help` | Show help and exit |
+
+Writes `PREFIX.txt`, plus `PREFIX.loci.tsv` (the kept loci) and `PREFIX.imap`
+when the input has them.
+
+```sh
+bpp-seqs mask run1.txt --masks masks.tsv --max-missing 0.5 --out run1.masked
 ```
 
 ### `bpp-seqs check` — verify a sequence file

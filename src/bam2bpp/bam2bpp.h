@@ -165,7 +165,7 @@ typedef struct {
  * ---------------------------------------------------------------------- */
 
 /* Open all BAMs; returns NULL on any failure */
-BamFile **open_bams(char **paths, int n, int max_depth);
+BamFile **open_bams(char **paths, int n, int max_depth, const char *ref_path);
 
 /* Close and free all BAMs */
 void close_bams(BamFile **bams, int n);
